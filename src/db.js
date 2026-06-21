@@ -5,7 +5,7 @@ require('dotenv').config();
 // and give you a self-signed-ish chain, so we relax cert verification rather
 // than asking the user to vendor a CA bundle for a take-home task. Don't do
 // rejectUnauthorized:false for anything that handles real user data.
-const isLocal = (process.env.DATABASE_URL || '').includes('localhost');
+const isLocal = /localhost|127\.0\.0\.1|\[::1\]/.test(process.env.DATABASE_URL || '');
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,

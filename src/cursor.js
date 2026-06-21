@@ -30,14 +30,17 @@
  *    Net effect: no duplicates, no skipped rows, regardless of writes
  *    happening concurrently.
  *
- * The cursor itself is just the (created_at, id) of the last row sent to the
- * client, base64-encoded so it's an opaque token from the API consumer's
- * point of view (they shouldn't need to know or care what's inside it).
+ * The cursor itself is just the exact (created_at, id) of the last row sent
+ * to the client, base64-encoded so it's an opaque token from the API
+ * consumer's point of view. routes.js returns timestamps as text with
+ * microsecond precision; relying on JavaScript Date would silently round the
+ * Postgres timestamp to milliseconds and could skip rows at page boundaries.
  */
 
 function encodeCursor(row) {
   const payload = JSON.stringify({
-    created_at: row.created_at.toISOString(),
+    created_at:
+      row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
     id: row.id,
   });
   return Buffer.from(payload, 'utf8').toString('base64url');
@@ -53,7 +56,7 @@ function decodeCursor(cursor) {
     if (isNaN(createdAt.getTime()) || !Number.isInteger(id)) {
       throw new Error('malformed cursor fields');
     }
-    return { created_at: createdAt, id };
+    return { created_at: parsed.created_at, id };
   } catch (err) {
     const error = new Error('Invalid cursor');
     error.statusCode = 400;

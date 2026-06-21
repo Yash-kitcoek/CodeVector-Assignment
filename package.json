@@ -7,7 +7,8 @@
   "scripts": {
     "start": "node src/server.js",
     "seed": "node seed/seed.js",
-    "simulate-writes": "node seed/simulate-writes.js"
+    "simulate-writes": "node seed/simulate-writes.js",
+    "check": "node --check src/server.js && node --check src/routes.js && node --check src/cursor.js && node --check seed/seed.js && node --check seed/simulate-writes.js && node test/cursor.test.js"
   },
   "dependencies": {
     "express": "^4.19.2",

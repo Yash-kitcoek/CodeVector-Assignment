@@ -42,7 +42,7 @@ router.get('/products', async (req, res, next) => {
       params.push(cursor.created_at);
       params.push(cursor.id);
       conditions.push(
-        `(created_at, id) < ($${params.length - 1}, $${params.length})`
+        `(created_at, id) < ($${params.length - 1}::timestamptz, $${params.length}::bigint)`
       );
     }
 
@@ -56,7 +56,13 @@ router.get('/products', async (req, res, next) => {
     // one more row than we need).
     params.push(limit + 1);
     const sql = `
-      SELECT id, name, category, price, created_at, updated_at
+      SELECT
+        id,
+        name,
+        category,
+        price,
+        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at,
+        to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
       FROM products
       ${whereClause}
       ORDER BY created_at DESC, id DESC

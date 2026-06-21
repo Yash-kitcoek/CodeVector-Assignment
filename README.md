@@ -1,161 +1,203 @@
-# Product Catalog — CodeVector take-home
+# Product Catalog - CodeVector take-home
 
-Browse ~200,000 products, newest first, filter by category, paginate fast,
+Browse about 200,000 products, newest first, filter by category, paginate fast,
 and stay correct while data is changing underneath the browse session.
 
 ## Stack
 
-Node.js + Express + PostgreSQL (`pg`, no ORM). Plain HTML/JS frontend, no
-build step. Chosen because Postgres gives composite indexes and row-constructor
-comparisons that make correct, fast pagination straightforward to reason
-about, and a thin `pg` layer keeps the actual query — the part this task is
-testing — visible instead of hidden behind a query builder.
+Node.js + Express + PostgreSQL (`pg`, no ORM). The frontend is plain HTML/CSS/JS
+served by Express, so there is no build step.
 
-## The two requirements, and how they're met
+I chose Postgres because this task is really about query shape. Composite
+indexes and row-constructor comparisons make the important part easy to see and
+easy to explain. I kept the backend thin for the same reason: the pagination
+query is visible in `src/routes.js` instead of being hidden behind an ORM.
 
-### 1. Pagination should be fast
+## Requirement checklist
 
-Pagination uses **keyset (seek) pagination**, not `OFFSET`/`LIMIT`. The
-client sends a cursor (an opaque, base64-encoded `{created_at, id}` of the
-last row it saw); the server queries
-`WHERE (created_at, id) < (cursor_created_at, cursor_id) ORDER BY created_at DESC, id DESC LIMIT n`.
-Two indexes back this: `(created_at DESC, id DESC)` for the unfiltered feed,
-and `(category, created_at DESC, id DESC)` for category-filtered browsing.
+- Browse 200,000 products: `seed/seed.sql` creates 200,000 rows.
+- Newest first: `/api/products` orders by `created_at DESC, id DESC`.
+- Filter by category: `/api/products?category=Electronics`.
+- Paginate: `/api/products?limit=40&cursor=...`.
+- Fast deep pagination: keyset pagination, no `OFFSET`.
+- Correct while data changes: cursors are anchored to the last row seen, so new
+  rows inserted ahead of the cursor do not shift the user's next page.
+- Bonus UI: `/` serves a small catalog browser with category filters and
+  infinite scroll.
 
-Measured on this dataset (200k rows, local Postgres 16):
-- First page: **0.17ms**, index scan, no sort.
-- Page at depth 100,000 via `OFFSET 100000 LIMIT 20`: **54ms** (Postgres has
-  to walk and discard 100,020 rows).
-- The same depth via keyset cursor: **0.14ms** — about **380x faster**, and
-  that gap widens as the table grows or the user pages deeper. `OFFSET`
-  pagination doesn't get slowly worse with scale, it gets *linearly* worse
-  with depth, on every single request.
+## Why pagination stays fast
 
-`id` exists purely as a tiebreaker for when two rows share a `created_at`
-(timestamp collisions happen, especially with bulk-seeded or bulk-imported
-data) — without it, ties could be ordered inconsistently across requests and
-silently produce duplicates or gaps.
+The API uses keyset pagination:
 
-### 2. Correct results while data changes
-
-This is the part `OFFSET` pagination actually gets *wrong*, not just slow:
-`OFFSET` identifies a page by row-count-from-the-start. If something is
-inserted ahead of where a user is browsing, every later row shifts position,
-so the next `OFFSET` request re-shows rows the user already saw and skips
-rows that got pushed past it.
-
-Keyset pagination anchors each page to actual data (the last row's
-`created_at`/`id`), not a row count, so it's immune to that. New products are
-the newest items in a "newest first" feed, and the cursor only ever moves
-*backward* in time as a user pages forward — so newly-inserted rows land
-ahead of the cursor (on a fresh page 1), never inside pages the user is
-mid-way through. Updates to existing rows (e.g. a price change) don't move
-the row at all, because the sort key is `created_at`, not `updated_at`.
-
-This isn't just argued in the README — it's tested.
-`seed/simulate-writes.js` runs against the real, running API: it pages
-through the full catalog while concurrently inserting 50 new products and
-updating 50 existing ones partway through the browse, then asserts zero
-duplicates and zero missing rows across all 200,000 pre-existing products.
-Output from an actual run:
-
-```
-[PASS] No duplicate products seen during browse.
-[PASS] All 200000 pre-existing products were seen (missing: 0).
-[INFO] 0 of the 50 mid-browse inserted products leaked into this session (expected).
-[INFO] 50/50 concurrently-updated products were correctly seen exactly once.
-
-✅ ALL CHECKS PASSED
+```sql
+WHERE (created_at, id) < ($cursor_created_at, $cursor_id)
+ORDER BY created_at DESC, id DESC
+LIMIT $limit
 ```
 
-## The seed script
+The cursor is an opaque base64url token containing the last product's
+`created_at` and `id`.
 
-`seed/seed.sql` generates 200,000 products with a **single set-based
-`INSERT ... SELECT`** driven by `generate_series()`, with `name`/`category`/
-`price`/`created_at` built from random picks over small arrays inside the
-query itself. No loop, no per-row round trip. On this machine it inserts all
-200,000 rows in **~3.3 seconds**. The naive alternative — 200,000 individual
-`INSERT` statements (even batched in application code) — pays per-statement
-network/transaction overhead 200,000 times and is the "slow approach in a
-loop" the task explicitly warns against.
+There are two matching indexes:
 
-Run it with `npm run seed` (wraps `seed/schema.sql` + `seed/seed.sql` against
-whatever `DATABASE_URL` is set).
+```sql
+CREATE INDEX idx_products_created_id
+  ON products (created_at DESC, id DESC);
+
+CREATE INDEX idx_products_category_created_id
+  ON products (category, created_at DESC, id DESC);
+```
+
+`OFFSET` gets slower as the user pages deeper because Postgres must walk and
+discard skipped rows. Keyset pagination says "continue after this exact row,"
+which lets Postgres walk the index from the cursor position.
+
+The `id` tie-breaker matters. Many products can share the same timestamp,
+especially after a bulk seed. Sorting only by timestamp can produce unstable
+page boundaries; sorting by `(created_at, id)` gives every row a deterministic
+position.
+
+The API returns timestamp columns as UTC text with microsecond precision before
+encoding the cursor. That avoids a subtle JavaScript `Date` problem: Postgres
+stores microseconds, but JavaScript dates only preserve milliseconds. Losing
+those extra digits at a cursor boundary can skip rows.
+
+## Why browsing stays correct while writes happen
+
+`OFFSET` identifies a page by row count from the start. If 50 new products are
+inserted while a user is on page 10, every later row shifts, and page 11 can
+repeat products or skip products.
+
+This API identifies the next page by the last row the user actually saw. New
+products are newer than the cursor and belong on page 1 of a fresh browse
+session, not retroactively in the middle of the current one. Updates to fields
+like price or `updated_at` do not move a product because the feed order is
+based on creation time.
+
+`seed/simulate-writes.js` tests this against the real running API. It starts a
+browse session, inserts 50 products and updates 50 existing products while the
+browse is in progress, then verifies:
+
+- no duplicate products were returned;
+- every product that existed before the browse started was seen;
+- concurrently updated products were still seen exactly once.
+
+## Seed script
+
+`seed/seed.sql` uses one set-based `INSERT ... SELECT` driven by
+`generate_series(1, 200000)`.
+
+That is intentional. A row-by-row loop would do 200,000 individual statements
+or network round trips. Here Postgres generates and inserts the whole dataset
+in one bulk operation, then runs `ANALYZE products` so the planner has fresh
+statistics.
+
+Run it with:
+
+```bash
+npm run seed
+```
+
+## API
+
+```http
+GET /api/health
+GET /api/categories
+GET /api/products?limit=40
+GET /api/products?category=Electronics&limit=40
+GET /api/products?cursor=<nextCursor>
+```
+
+Example response:
+
+```json
+{
+  "products": [
+    {
+      "id": "123",
+      "name": "Compact Steel Water Bottle",
+      "category": "Home & Kitchen",
+      "price": 24.99,
+      "created_at": "2026-06-22T10:20:30.456Z",
+      "updated_at": "2026-06-22T10:20:30.456Z"
+    }
+  ],
+  "nextCursor": "eyJjcmVhdGVkX2F0IjoiLi4uIiwiaWQiOjEyM30",
+  "hasMore": true
+}
+```
 
 ## Project layout
 
-```
-seed/schema.sql          table + indexes
-seed/seed.sql             the 200k bulk insert
-seed/seed.js              runs the two .sql files against DATABASE_URL
-seed/simulate-writes.js   correctness test against the live API (see above)
-src/server.js              Express app, serves API + static frontend
-src/routes.js               /api/products, /api/categories
-src/cursor.js                keyset cursor encode/decode + the full rationale
-src/db.js                    pg Pool
-public/index.html            bonus UI — infinite scroll, category filter
+```text
+seed/schema.sql          table and indexes
+seed/seed.sql            200k set-based bulk insert
+seed/seed.js             runs schema.sql and seed.sql
+seed/simulate-writes.js  correctness check against the live API
+src/server.js            Express app, API + static UI
+src/routes.js            /api/products and /api/categories
+src/cursor.js            cursor encode/decode helpers
+src/db.js                pg Pool
+public/index.html        bonus UI
+test/cursor.test.js      small cursor unit test
 ```
 
-## Running it locally
+## Run locally
 
-```
+```bash
 npm install
-cp .env.example .env        # point DATABASE_URL at your Postgres
-npm run seed                # ~3-4s, creates schema + 200k products
-npm start                   # http://localhost:3000
-node seed/simulate-writes.js   # optional: re-run the correctness check
+cp .env.example .env
+npm run seed
+npm start
 ```
 
-## Deploying (Render + Neon/Supabase)
+Then open:
 
-1. Create a free Postgres database on Neon or Supabase, copy its connection
-   string.
-2. Run `DATABASE_URL=<that connection string> npm run seed` once, locally,
-   to populate it (or run the same command from a Render shell after deploy).
-3. Push this repo to GitHub.
-4. On Render: New → Web Service → connect the repo. Build command
-   `npm install`, start command `npm start`. Add an environment variable
-   `DATABASE_URL` with the Neon/Supabase connection string.
-5. Once deployed, Render gives a public URL serving both the API and the
-   bonus UI at `/`.
+```text
+http://localhost:3000
+```
 
-*(I wasn't able to actually click through these signups myself — see the
-note in my reply for why — but this is the exact path I'd take, and the app
-is written and tested to make that a copy-paste deploy.)*
+Optional checks:
 
-## What I'd improve with more time
+```bash
+npm run check
+node seed/simulate-writes.js
+```
 
-- **Total counts**: the UI currently doesn't show "X of 200,000" because a
-  `COUNT(*)` over a filtered set is itself a non-trivial scan at this size.
-  I'd maintain a denormalized per-category counter (trigger or async job)
-  instead of computing it live.
-- **Categories endpoint**: `/api/categories` does a `GROUP BY` over the full
-  table. Fine for a dropdown hit occasionally, but I'd cache it (it changes
-  rarely) rather than re-scan on every request.
-- **Cursor tampering**: cursors are base64 but not signed, so a client could
-  hand-craft one. Low stakes here (read-only listing), but I'd HMAC-sign them
-  if this were a real product.
-- **Rate limiting / auth**: none of either right now — fine for a take-home,
-  not fine for production.
-- **Bidirectional pagination**: only "next page" is implemented. A "previous
-  page" needs a second cursor direction (or reversing the comparison/sort and
-  re-reversing results), which I scoped out to stay focused on the two
-  stated requirements.
+Run `seed/simulate-writes.js` in a second terminal while `npm start` is already
+running.
+
+## Deploying
+
+Recommended free path:
+
+1. Create a free Postgres database on Neon or Supabase.
+2. Put the connection string in `.env` as `DATABASE_URL=...`.
+3. Run `npm run seed` once against that database.
+4. Push the repo to GitHub.
+5. Create a Render Web Service.
+6. Build command: `npm install`.
+7. Start command: `npm start`.
+8. Add the same `DATABASE_URL` environment variable in Render.
+
+Render will serve both the API and the UI from the public service URL.
+
+## What I would improve with more time
+
+- Cache `/api/categories`; it is fine for a take-home, but it does scan and
+  group the table.
+- Sign cursors with an HMAC. The current cursor is opaque but not tamper-proof.
+- Add rate limiting and request logging for a public production API.
+- Add bidirectional pagination. This submission only needs "next page."
+- Add a real integration test that spins up disposable Postgres in CI.
 
 ## How I used AI
 
-I used Claude to scaffold the boilerplate (Express routing, the seed runner
-script, the HTML/CSS for the bonus UI) and to write the correctness-test
-harness faster than I'd type it by hand. The pagination strategy itself
-(keyset vs. offset, why offset breaks under concurrent writes, the row
-constructor comparison trick, the composite index design) is something I
-already understood going in — that's the actual point of the task, so I
-made those calls myself and used AI to execute them, not to decide them.
+I used AI as a coding accelerator for boilerplate, UI styling, and test-harness
+shape. I kept the key engineering decisions small enough to explain live:
+Postgres, keyset pagination, the `(created_at, id)` ordering, and the matching
+indexes.
 
-One thing worth flagging: in an earlier draft, the first version of the
-correctness-test script logged every single page (8,000+ lines for a 25-item
-page size against 200k rows) which was just noisy output, not a logic bug —
-I caught it by actually running the script and watching the output, not by
-reading the code. The fix was cosmetic (log every Nth page instead of every
-page), not a fix to the pagination logic itself, which was correct on the
-first run.
+One thing AI is easy to get wrong here is reaching for `OFFSET` because it is
+simple. I avoided that because it is both slower at deep pages and incorrect
+when rows are inserted ahead of the user's current position.
