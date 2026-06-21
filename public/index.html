@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Catalog — 200,000 products</title>
+<style>
+  :root {
+    --ink: #1c1b19;
+    --paper: #f6f3ed;
+    --line: #ded7c8;
+    --rust: #b5502f;
+    --mono: "IBM Plex Mono", "SF Mono", Consolas, monospace;
+    --serif: "Iowan Old Style", "Georgia", serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--serif);
+    -webkit-font-smoothing: antialiased;
+  }
+  header {
+    position: sticky;
+    top: 0;
+    background: var(--paper);
+    border-bottom: 1px solid var(--line);
+    padding: 1.25rem 1.5rem 1rem;
+    z-index: 10;
+  }
+  .title-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    max-width: 1100px;
+    margin: 0 auto;
+  }
+  h1 {
+    margin: 0;
+    font-size: 1.5rem;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .count {
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    color: #6b6457;
+  }
+  .controls {
+    max-width: 1100px;
+    margin: 0.9rem auto 0;
+    display: flex;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+  select {
+    font-family: var(--mono);
+    font-size: 0.8rem;
+    padding: 0.5rem 0.7rem;
+    border: 1px solid var(--line);
+    background: white;
+    color: var(--ink);
+    border-radius: 2px;
+  }
+  main {
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: 1.5rem;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 1px;
+    background: var(--line);
+    border: 1px solid var(--line);
+  }
+  .card {
+    background: var(--paper);
+    padding: 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    min-height: 130px;
+  }
+  .card .cat {
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--rust);
+  }
+  .card .name {
+    font-size: 0.98rem;
+    line-height: 1.3;
+    flex-grow: 1;
+  }
+  .card .meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    color: #6b6457;
+    border-top: 1px solid var(--line);
+    padding-top: 0.4rem;
+  }
+  .card .price {
+    font-family: var(--mono);
+    font-size: 0.95rem;
+    color: var(--ink);
+    font-weight: 600;
+  }
+  #sentinel {
+    height: 1px;
+  }
+  .status {
+    text-align: center;
+    padding: 2rem;
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    color: #6b6457;
+  }
+  .status.error { color: var(--rust); }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="title-row">
+    <h1>Catalog</h1>
+    <span class="count" id="count">loading…</span>
+  </div>
+  <div class="controls">
+    <select id="category">
+      <option value="">All categories</option>
+    </select>
+  </div>
+</header>
+
+<main>
+  <div class="grid" id="grid"></div>
+  <div id="sentinel"></div>
+  <div class="status" id="status">Loading products…</div>
+</main>
+
+<script>
+const API_BASE = ''; // same origin
+const grid = document.getElementById('grid');
+const statusEl = document.getElementById('status');
+const countEl = document.getElementById('count');
+const categorySelect = document.getElementById('category');
+
+let cursor = null;
+let hasMore = true;
+let loading = false;
+let currentCategory = '';
+
+const fmtPrice = (n) => '$' + Number(n).toFixed(2);
+const fmtDate = (iso) => new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+
+function renderCard(p) {
+  const card = document.createElement('div');
+  card.className = 'card';
+  card.innerHTML = `
+    <span class="cat">${p.category}</span>
+    <span class="name">${p.name}</span>
+    <span class="meta">
+      <span class="price">${fmtPrice(p.price)}</span>
+      <span>${fmtDate(p.created_at)}</span>
+    </span>
+  `;
+  return card;
+}
+
+async function loadCategories() {
+  const res = await fetch(`${API_BASE}/api/categories`);
+  const data = await res.json();
+  for (const c of data.categories) {
+    const opt = document.createElement('option');
+    opt.value = c.category;
+    opt.textContent = `${c.category} (${c.count.toLocaleString()})`;
+    categorySelect.appendChild(opt);
+  }
+}
+
+async function loadNextPage() {
+  if (loading || !hasMore) return;
+  loading = true;
+  statusEl.textContent = 'Loading more…';
+  statusEl.classList.remove('error');
+
+  try {
+    const url = new URL(`${API_BASE}/api/products`, window.location.origin);
+    url.searchParams.set('limit', 40);
+    if (currentCategory) url.searchParams.set('category', currentCategory);
+    if (cursor) url.searchParams.set('cursor', cursor);
+
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`API error ${res.status}`);
+    const data = await res.json();
+
+    for (const p of data.products) {
+      grid.appendChild(renderCard(p));
+    }
+
+    cursor = data.nextCursor;
+    hasMore = data.hasMore;
+    countEl.textContent = `${grid.children.length.toLocaleString()} loaded`;
+    statusEl.textContent = hasMore ? 'Scroll for more' : 'End of catalog — no more products';
+  } catch (err) {
+    statusEl.textContent = `Couldn't load products: ${err.message}`;
+    statusEl.classList.add('error');
+  } finally {
+    loading = false;
+  }
+}
+
+function resetAndLoad() {
+  grid.innerHTML = '';
+  cursor = null;
+  hasMore = true;
+  loadNextPage();
+}
+
+categorySelect.addEventListener('change', (e) => {
+  currentCategory = e.target.value;
+  resetAndLoad();
+});
+
+const observer = new IntersectionObserver((entries) => {
+  if (entries[0].isIntersecting) loadNextPage();
+}, { rootMargin: '600px' });
+observer.observe(document.getElementById('sentinel'));
+
+loadCategories();
+loadNextPage();
+</script>
+
+</body>
+</html>

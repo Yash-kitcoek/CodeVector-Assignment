@@ -1,0 +1,21 @@
+{
+  "name": "codevector-products-backend",
+  "version": "1.0.0",
+  "description": "Browse 200k products, newest first, with fast cursor-based pagination that stays correct while data changes.",
+  "main": "src/server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node src/server.js",
+    "seed": "node seed/seed.js",
+    "simulate-writes": "node seed/simulate-writes.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "pg": "^8.12.0",
+    "dotenv": "^16.4.5",
+    "cors": "^2.8.5"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
